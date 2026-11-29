@@ -4,6 +4,8 @@
 
 This guide will help you prepare DEM data using QGIS in order to render 3D looking shaded-relief maps in Blender. 
 
+For a scripted country-level preparation workflow, see the [DEM preparation guide](DEM-prep/readme.md).
+
 Tweet me your finished maps, and feel free to ask any questions!   [![Twitter URL](https://img.shields.io/twitter/url/https/twitter.com/joewdavies.svg?style=social&label=Follow%20%40joewdavies)](https://twitter.com/joewdavies)
 
 

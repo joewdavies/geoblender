@@ -4,3 +4,4 @@ tiles_tmp/
 output/
 .env
 __pycache__
+.venv/

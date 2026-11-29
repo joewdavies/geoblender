@@ -213,7 +213,7 @@ def clip_dem_by_aoi(dem_tif: Path, aoi_path: Path, aoi_layer, out_tif: Path) -> 
             src,
             geoms,
             crop=True,
-            nodata=src.nodata
+            filled=False
         )
 
         profile = src.profile.copy()
@@ -223,8 +223,11 @@ def clip_dem_by_aoi(dem_tif: Path, aoi_path: Path, aoi_layer, out_tif: Path) -> 
             transform=transform
         )
 
-    with rasterio.open(out_tif, "w", **profile) as dst:
-        dst.write(clipped)
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+        with rasterio.open(out_tif, "w", **profile) as dst:
+            fill_value = profile["nodata"] if profile["nodata"] is not None else 0
+            dst.write(clipped.filled(fill_value))
+            dst.write_mask(~np.ma.getmaskarray(clipped).any(axis=0))
 
     print(f"[✓] Clipped DEM → {out_tif.name}")
     return out_tif
@@ -267,42 +270,44 @@ def export_rendered_dem_uint16(
     percentile_clip=None
 ):
     """
-    Export DEM as 16-bit unsigned integer (0–65535),
-    rescaled from existing elevation values.
+    Export DEM as 16-bit unsigned integer (0–65535), preserving
+    valid pixels separately from the rescaled elevation values.
     """
 
     with rasterio.open(dem_tif) as src:
-        dem = src.read(1).astype("float32")
+        dem = src.read(1, masked=True).astype("float32")
         profile = src.profile.copy()
-        nodata = src.nodata
-
-    # Mask NoData
-    if nodata is not None:
-        dem = np.where(dem == nodata, np.nan, dem)
+    valid = ~np.ma.getmaskarray(dem) & np.isfinite(dem.data)
+    values = dem.data[valid]
+    if values.size == 0:
+        raise RuntimeError("DEM has no valid elevation values")
 
     # Optional percentile clip (usually OFF for displacement)
     if percentile_clip:
-        vmin, vmax = np.nanpercentile(dem, percentile_clip)
+        vmin, vmax = np.percentile(values, percentile_clip)
     else:
-        vmin = np.nanmin(dem)
-        vmax = np.nanmax(dem)
+        vmin = np.min(values)
+        vmax = np.max(values)
 
     if vmin == vmax:
         raise RuntimeError("DEM has zero elevation range")
 
     # Rescale to 0–65535
-    dem_norm = (dem - vmin) / (vmax - vmin)
-    dem_uint16 = np.clip(dem_norm * 65535, 0, 65535).astype(np.uint16)
+    dem_uint16 = np.zeros(dem.shape, dtype=np.uint16)
+    dem_norm = (values - vmin) / (vmax - vmin)
+    dem_uint16[valid] = np.clip(dem_norm * 65535, 0, 65535).astype(np.uint16)
 
     profile.update(
         driver="GTiff",
         dtype="uint16",
         count=1,
-        nodata=0
+        nodata=None
     )
 
-    with rasterio.open(out_tif, "w", **profile) as dst:
-        dst.write(dem_uint16, 1)
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+        with rasterio.open(out_tif, "w", **profile) as dst:
+            dst.write(dem_uint16, 1)
+            dst.write_mask(valid)
 
     print(f"[✓] 16-bit DEM written → {out_tif.name}")
     print(f"    value range: {vmin:.2f} → {vmax:.2f}")
