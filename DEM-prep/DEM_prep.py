@@ -19,8 +19,8 @@ Steps:
 # USER CONFIGURATION SETTINGS
 # ============================================================
 
-COUNTRY_CODE  = "KR"  # ISO 3166-1 alpha-2 country code
-DESIRED_EPSG = 5179   # output DEM projection (EPSG code)
+COUNTRY_CODE  = "LA"  # ISO 3166-1 alpha-2 country code
+DESIRED_EPSG = 4676   # output DEM projection (EPSG code)
 
 COUNTRIES_GPKG = "./input/CNTR_RG_01M_2024_4326.gpkg"
 AOI_OUTPUT = "./input/aoi/aoi.gpkg"
@@ -28,7 +28,6 @@ AOI_OUTPUT = "./input/aoi/aoi.gpkg"
 
 # INPUTS
 TILES_DIR = "./input/tiles"                 # Folder with DEM ZIP tiles
-EXTRACTED_TILES_DIR = "./input/tiles_tmp"   # Temp extraction folder
 AOI_LAYER = "aoi"                        # Layer name inside gpkg
 
 # OUTPUTS
@@ -51,7 +50,6 @@ WATER_EXTRACT_DIR = "./input/water/tmp"
 WATER_MASK_NAME = "water_mask.png"
 
 #SENTINEL SETTINGS
-SENTINEL_RGB = "./output/sentinel/sentinel_rgb.tif"
 SENTINEL_MAX_CLOUD = 5  # Max cloud cover percentage for Sentinel image
 SENTINEL_TIME_RANGE = ("2023-07-01", "2023-09-15") # Time range for Sentinel image
 
@@ -62,19 +60,28 @@ PERCENTILE_CLIP = (0.1, 99.9)  # A percentile stretch is a way of converting raw
 # ============================================================
 
 
+import argparse
 import sys
 import zipfile
 import numpy as np
 import rasterio
 import geopandas as gpd
 import pandas as pd
-import shutil
+import tempfile
 
+from datetime import date
 from pathlib import Path
 from rasterio.merge import merge
-from rasterio.mask import mask
-from rasterio.features import rasterize
+from rasterio.features import geometry_mask, geometry_window, rasterize
+from rasterio.shutil import copy as copy_raster
 from rasterio.warp import calculate_default_transform, reproject, Resampling
+from rasterio.windows import Window
+
+
+def raster_windows(width: int, height: int, size: int = 512):
+    for row in range(0, height, size):
+        for col in range(0, width, size):
+            yield Window(col, row, min(size, width - col), min(size, height - row))
 
 def create_aoi_from_country(
     countries_gpkg: Path,
@@ -92,7 +99,7 @@ def create_aoi_from_country(
         raise RuntimeError(f"Country code '{country_code}' not found")
 
     out_gpkg.parent.mkdir(parents=True, exist_ok=True)
-    match.to_file(out_gpkg, driver="GPKG")
+    match.to_file(out_gpkg, layer=AOI_LAYER, driver="GPKG")
 
     print(f"[✓] AOI created for country '{country_code}' → {out_gpkg.name}")
     return out_gpkg
@@ -102,10 +109,9 @@ def create_aoi_from_country(
 # ------------------------------------------------------------
 
 def extract_dem_zips(tiles_dir: Path, extract_dir: Path) -> list[Path]:
-    # Clear extract_dir on each run
-    if extract_dir.exists():
-        shutil.rmtree(extract_dir)
     extract_dir.mkdir(parents=True, exist_ok=True)
+    if any(extract_dir.iterdir()):
+        raise RuntimeError(f"Extraction directory is not empty: {extract_dir}")
 
     zip_files = list(tiles_dir.glob("*.zip"))
     if not zip_files:
@@ -129,22 +135,7 @@ def extract_dem_zips(tiles_dir: Path, extract_dir: Path) -> list[Path]:
 # ------------------------------------------------------------
 
 def merge_dem_tiles(tile_paths: list[Path], out_tif: Path) -> Path:
-    srcs = [rasterio.open(t) for t in tile_paths]
-
-    mosaic, transform = merge(srcs)
-
-    profile = srcs[0].profile.copy()
-    profile.update(
-        height=mosaic.shape[1],
-        width=mosaic.shape[2],
-        transform=transform
-    )
-
-    with rasterio.open(out_tif, "w", **profile) as dst:
-        dst.write(mosaic)
-
-    for src in srcs:
-        src.close()
+    merge(tile_paths, dst_path=out_tif, mem_limit=64)
 
     print(f"[✓] Merged DEM → {out_tif.name}")
     return out_tif
@@ -208,26 +199,34 @@ def clip_dem_by_aoi(dem_tif: Path, aoi_path: Path, aoi_layer, out_tif: Path) -> 
     with rasterio.open(dem_tif) as src:
         gdf = gdf.to_crs(src.crs)
         geoms = [geom for geom in gdf.geometry]
-
-        clipped, transform = mask(
-            src,
-            geoms,
-            crop=True,
-            filled=False
-        )
+        try:
+            crop = geometry_window(src, geoms)
+        except rasterio.errors.WindowError as exc:
+            raise ValueError("Input shapes do not overlap raster.") from exc
 
         profile = src.profile.copy()
         profile.update(
-            height=clipped.shape[1],
-            width=clipped.shape[2],
-            transform=transform
+            height=int(crop.height),
+            width=int(crop.width),
+            transform=src.window_transform(crop)
         )
 
-    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
-        with rasterio.open(out_tif, "w", **profile) as dst:
-            fill_value = profile["nodata"] if profile["nodata"] is not None else 0
-            dst.write(clipped.filled(fill_value))
-            dst.write_mask(~np.ma.getmaskarray(clipped).any(axis=0))
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+            with rasterio.open(out_tif, "w", **profile) as dst:
+                fill_value = profile["nodata"] if profile["nodata"] is not None else 0
+                for window in raster_windows(dst.width, dst.height):
+                    source_window = Window(
+                        crop.col_off + window.col_off, crop.row_off + window.row_off,
+                        window.width, window.height
+                    )
+                    data = src.read(window=source_window, masked=True)
+                    inside = geometry_mask(
+                        geoms, out_shape=(int(window.height), int(window.width)),
+                        transform=src.window_transform(source_window), invert=True
+                    )
+                    valid = inside & ~np.ma.getmaskarray(data).any(axis=0)
+                    dst.write(np.where(valid[np.newaxis, :, :], data.data, fill_value), window=window)
+                    dst.write_mask(valid, window=window)
 
     print(f"[✓] Clipped DEM → {out_tif.name}")
     return out_tif
@@ -275,39 +274,41 @@ def export_rendered_dem_uint16(
     """
 
     with rasterio.open(dem_tif) as src:
-        dem = src.read(1, masked=True).astype("float32")
         profile = src.profile.copy()
-    valid = ~np.ma.getmaskarray(dem) & np.isfinite(dem.data)
-    values = dem.data[valid]
-    if values.size == 0:
-        raise RuntimeError("DEM has no valid elevation values")
+        if percentile_clip:
+            dem = src.read(1, masked=True).astype("float32")
+            valid = ~np.ma.getmaskarray(dem) & np.isfinite(dem.data)
+            values = dem.data[valid]
+            if values.size == 0:
+                raise RuntimeError("DEM has no valid elevation values")
+            vmin, vmax = np.percentile(values, percentile_clip)
+        else:
+            vmin, vmax = np.inf, -np.inf
+            for window in raster_windows(src.width, src.height):
+                dem = src.read(1, window=window, masked=True).astype("float32")
+                valid = ~np.ma.getmaskarray(dem) & np.isfinite(dem.data)
+                if valid.any():
+                    vmin = min(vmin, np.min(dem.data[valid]))
+                    vmax = max(vmax, np.max(dem.data[valid]))
+            if not np.isfinite(vmin):
+                raise RuntimeError("DEM has no valid elevation values")
 
-    # Optional percentile clip (usually OFF for displacement)
-    if percentile_clip:
-        vmin, vmax = np.percentile(values, percentile_clip)
-    else:
-        vmin = np.min(values)
-        vmax = np.max(values)
+        if vmin == vmax:
+            raise RuntimeError("DEM has zero elevation range")
 
-    if vmin == vmax:
-        raise RuntimeError("DEM has zero elevation range")
-
-    # Rescale to 0–65535
-    dem_uint16 = np.zeros(dem.shape, dtype=np.uint16)
-    dem_norm = (values - vmin) / (vmax - vmin)
-    dem_uint16[valid] = np.clip(dem_norm * 65535, 0, 65535).astype(np.uint16)
-
-    profile.update(
-        driver="GTiff",
-        dtype="uint16",
-        count=1,
-        nodata=None
-    )
-
-    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
-        with rasterio.open(out_tif, "w", **profile) as dst:
-            dst.write(dem_uint16, 1)
-            dst.write_mask(valid)
+        profile.update(driver="GTiff", dtype="uint16", count=1, nodata=None)
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+            with rasterio.open(out_tif, "w", **profile) as dst:
+                for window in raster_windows(src.width, src.height):
+                    dem = src.read(1, window=window, masked=True).astype("float32")
+                    valid = ~np.ma.getmaskarray(dem) & np.isfinite(dem.data)
+                    values = dem.data[valid]
+                    result = np.zeros(dem.shape, dtype=np.uint16)
+                    result[valid] = np.clip(
+                        (values - vmin) / (vmax - vmin) * 65535, 0, 65535
+                    ).astype(np.uint16)
+                    dst.write(result, 1, window=window)
+                    dst.write_mask(valid, window=window)
 
     print(f"[✓] 16-bit DEM written → {out_tif.name}")
     print(f"    value range: {vmin:.2f} → {vmax:.2f}")
@@ -326,29 +327,22 @@ def create_vector_mask(
 
     with rasterio.open(dem_tif) as src:
         gdf = gdf.to_crs(src.crs)
-        transform = src.transform
-        shape = (src.height, src.width)
         profile = src.profile.copy()
+        profile.update(driver="GTiff", dtype="uint8", count=4, nodata=None)
+        shapes = [(geom, burn_value) for geom in gdf.geometry]
 
-    mask_arr = rasterize(
-        [(geom, burn_value) for geom in gdf.geometry],
-        out_shape=shape,
-        transform=transform,
-        fill=0,
-        dtype="uint8"
-    )
-
-    rgba = np.zeros((4, shape[0], shape[1]), dtype=np.uint8)
-    rgba[3] = mask_arr  # alpha channel
-
-    profile.update(
-        driver="PNG",
-        dtype="uint8",
-        count=4
-    )
-
-    with rasterio.open(out_png, "w", **profile) as dst:
-        dst.write(rgba)
+        with tempfile.TemporaryDirectory(prefix="mask_", dir=out_png.parent) as temp_dir:
+            temp_tif = Path(temp_dir) / "mask.tif"
+            with rasterio.open(temp_tif, "w", **profile) as dst:
+                for window in raster_windows(src.width, src.height):
+                    shape = (int(window.height), int(window.width))
+                    rgba = np.zeros((4, *shape), dtype=np.uint8)
+                    rgba[3] = rasterize(
+                        shapes, out_shape=shape, transform=src.window_transform(window),
+                        fill=0, dtype="uint8"
+                    )
+                    dst.write(rgba, window=window)
+            copy_raster(temp_tif, out_png, driver="PNG")
 
     print(f"[✓] Mask written → {out_png.name}")
     
@@ -427,8 +421,6 @@ def resample_raster_to_dem(
     with rasterio.open(dem_tif) as dem:
         dst_crs = dem.crs
         dst_transform = dem.transform
-        dst_width = dem.width
-        dst_height = dem.height
         dst_profile = dem.profile.copy()
 
     with rasterio.open(src_tif) as src:
@@ -437,24 +429,18 @@ def resample_raster_to_dem(
             count=src.count
         )
 
-        data = np.zeros(
-            (src.count, dst_height, dst_width),
-            dtype=src.dtypes[0]
-        )
-
-        for i in range(src.count):
-            reproject(
-                source=rasterio.band(src, i + 1),
-                destination=data[i],
-                src_transform=src.transform,
-                src_crs=src.crs,
-                dst_transform=dst_transform,
-                dst_crs=dst_crs,
-                resampling=Resampling.bilinear
-            )
-
-    with rasterio.open(out_tif, "w", **dst_profile) as dst:
-        dst.write(data)
+        dst_profile.update(nodata=src.nodata)
+        with rasterio.open(out_tif, "w", **dst_profile) as dst:
+            for i in range(src.count):
+                reproject(
+                    source=rasterio.band(src, i + 1),
+                    destination=rasterio.band(dst, i + 1),
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=dst_transform,
+                    dst_crs=dst_crs,
+                    resampling=Resampling.bilinear
+                )
 
     print(f"[✓] Sentinel resampled to DEM grid → {out_tif.name}")
     
@@ -467,31 +453,69 @@ def get_raster_size(raster_path: Path) -> tuple[int, int]:
 # MAIN
 # ------------------------------------------------------------
 
+def iso_date(value: str) -> str:
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected date in YYYY-MM-DD format") from exc
+    if parsed.isoformat() != value:
+        raise argparse.ArgumentTypeError("expected date in YYYY-MM-DD format")
+    return value
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Prepare a country DEM for Blender.")
+    parser.add_argument("--country", default=COUNTRY_CODE, help="ISO alpha-2 country code")
+    parser.add_argument("--epsg", type=int, default=DESIRED_EPSG, help="output EPSG code")
+    parser.add_argument("--countries", type=Path, default=Path(COUNTRIES_GPKG), help="country boundaries GeoPackage")
+    parser.add_argument("--aoi-output", type=Path, default=Path(AOI_OUTPUT), help="output AOI GeoPackage")
+    parser.add_argument("--tiles-dir", type=Path, default=Path(TILES_DIR), help="directory containing DEM ZIPs")
+    parser.add_argument("--output-dir", type=Path, default=Path(OUTPUT_DIR), help="output directory")
+    parser.add_argument("--skip-sentinel", action="store_true", help="skip the Sentinel imagery download")
+    parser.add_argument("--sentinel-start", type=iso_date, default=SENTINEL_TIME_RANGE[0], help="imagery start date (YYYY-MM-DD)")
+    parser.add_argument("--sentinel-end", type=iso_date, default=SENTINEL_TIME_RANGE[1], help="imagery end date (YYYY-MM-DD)")
+    parser.add_argument("--sentinel-max-cloud", type=int, default=SENTINEL_MAX_CLOUD, help="maximum cloud cover percentage")
+    args = parser.parse_args(argv)
+    args.country = args.country.upper()
+    if len(args.country) != 2 or not args.country.isascii() or not args.country.isalpha():
+        parser.error("--country must be a two-letter ISO country code")
+    try:
+        rasterio.crs.CRS.from_epsg(args.epsg)
+    except rasterio.errors.CRSError:
+        parser.error("--epsg must be a valid EPSG code")
+    if args.sentinel_start > args.sentinel_end:
+        parser.error("--sentinel-start must not be later than --sentinel-end")
+    if not 0 <= args.sentinel_max_cloud <= 100:
+        parser.error("--sentinel-max-cloud must be between 0 and 100")
+    if args.aoi_output.resolve() == args.countries.resolve():
+        parser.error("--aoi-output must not overwrite --countries")
+    return args
+
+
 def main():
-    tiles_dir = Path(TILES_DIR)
-    extract_dir = Path(EXTRACTED_TILES_DIR)
-    output_dir = Path(OUTPUT_DIR)
+    args = parse_args()
+    output_dir = args.output_dir
 
     output_dir.mkdir(parents=True, exist_ok=True)
     
     aoi_path = create_aoi_from_country(
-    Path(COUNTRIES_GPKG),
-    COUNTRY_CODE,
-    Path(AOI_OUTPUT)
-)
+        args.countries,
+        args.country,
+        args.aoi_output
+    )
 
     merged_dem = output_dir / MERGED_DEM_NAME
     clipped_dem = output_dir / CLIPPED_DEM_NAME
     
-    tile_paths = extract_dem_zips(tiles_dir, extract_dir)
+    with tempfile.TemporaryDirectory(prefix="tiles_", dir=output_dir) as extract_dir:
+        tile_paths = extract_dem_zips(args.tiles_dir, Path(extract_dir))
+        merged_dem = merge_dem_tiles(tile_paths, merged_dem)
 
-    merged_dem = merge_dem_tiles(tile_paths, merged_dem)
-
-    reprojected_dem = output_dir / f"dem_epsg{DESIRED_EPSG}.tif"
+    reprojected_dem = output_dir / f"dem_epsg{args.epsg}.tif"
     reprojected_dem = reproject_dem(
         merged_dem,
         reprojected_dem,
-        DESIRED_EPSG
+        args.epsg
     )
 
     clipped_dem = clip_dem_by_aoi(
@@ -538,36 +562,25 @@ def main():
     #     output_dir / WATER_MASK_NAME
     # )
     
-    # SENTINEL ORTHOIMAGE
-    # Read DEM size
-    dem_width, dem_height = get_raster_size(clipped_dem)
+    if not args.skip_sentinel:
+        dem_width, dem_height = get_raster_size(clipped_dem)
+        dem_width, dem_height = fit_to_sentinel_limit(dem_width, dem_height)
+        print(f"Requesting Sentinel RGB at {dem_width} x {dem_height}px...")
 
-    # Sentinel Hub pixel limit
-    dem_width, dem_height = fit_to_sentinel_limit(dem_width, dem_height)
+        sentinel_out = output_dir / "sentinel" / "sentinel_rgb.tif"
+        sentinel_out.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"Requesting Sentinel RGB at {dem_width} x {dem_height}px...")
+        download_sentinel_rgb(
+            aoi_gpkg=str(aoi_path),
+            out_tif=str(sentinel_out),
+            max_cloud=args.sentinel_max_cloud,
+            time_range=(args.sentinel_start, args.sentinel_end),
+            width=dem_width,
+            height=dem_height,
+        )
 
-    sentinel_out = Path(SENTINEL_RGB)
-    sentinel_out.parent.mkdir(parents=True, exist_ok=True)
-
-    download_sentinel_rgb(
-        aoi_gpkg=AOI_OUTPUT,
-        out_tif=str(sentinel_out),
-        max_cloud=SENTINEL_MAX_CLOUD,
-        time_range=SENTINEL_TIME_RANGE,
-        width=dem_width,
-        height=dem_height,
-    )
-
-
-    # Optional but recommended: resample to DEM grid (guarantees alignment)
-    sentinel_draped = output_dir / "sentinel/sentinel_draped.tif"
-
-    resample_raster_to_dem(
-        sentinel_out,
-        clipped_dem,
-        sentinel_draped
-    )
+        sentinel_draped = output_dir / "sentinel" / "sentinel_draped.tif"
+        resample_raster_to_dem(sentinel_out, clipped_dem, sentinel_draped)
 
     # PRINT BLENDER DIMENSIONS
     print_blender_dims(output_dir / RENDERED_DEM_NAME)

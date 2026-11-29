@@ -18,6 +18,13 @@ For this tutorial i used the following software:
     - Blender 4.2.3 (I also previously used 2.92)  
     - QGIS 3.20
 
+The screenshots reflect those versions; newer interfaces may differ. Consult the
+[current Blender subdivision documentation](https://docs.blender.org/manual/en/latest/modeling/modifiers/generate/subdivision_surface.html#adaptive-subdivision)
+and [QGIS raster projection documentation](https://docs.qgis.org/latest/en/docs/user_manual/processing_algs/gdal/rasterprojections.html)
+when using newer versions. The complete tutorial has not been re-tested in them.
+Check the [data attribution and licence notes](DEM-prep/readme.md#data-sources-and-attribution)
+before publishing a map.
+
 
 I will be going through the whole process, using Wales as my area of interest.
 
@@ -113,6 +120,8 @@ If the camera is too zoomed-in, adjust the focal length property (when using a p
    ![image](https://github.com/user-attachments/assets/38f3a264-9d81-45c5-b64f-bfcf2ee7f063)
 
  - All we need to do is add an image texture by clicking add > texture > image texture. When the node appears, click the open image button and select the DEM .tif file we prepared earlier.
+
+ - Set the image texture's color space to **Non-Color** so elevation values are treated as data rather than display colors.
 
    ![image](https://github.com/user-attachments/assets/8b2eaf29-0b95-4c99-83f1-2a218d22d1ef)
 
